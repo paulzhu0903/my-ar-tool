@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>AR Pro 測量工具</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <!-- 使用 type="text/tailwindcss" 以支援 @apply 語法 -->
+    <style type="text/tailwindcss">
+        body { margin: 0; overflow: hidden; background: #000; font-family: sans-serif; touch-action: none; }
+        #video { position: absolute; width: 100%; height: 100%; object-fit: cover; z-index: 1; }
+        #three-canvas { position: absolute; width: 100%; height: 100%; z-index: 2; pointer-events: none; }
+        .crosshair {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            width: 24px; height: 24px; border: 2px solid white; border-radius: 50%;
+            z-index: 5; pointer-events: none; mix-blend-mode: difference;
+        }
+        .ui-layer {
+            position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%);
+            width: 90%; max-width: 400px; z-index: 10;
+            background: rgba(0,0,0,0.8); padding: 20px; border-radius: 20px;
+            color: white; backdrop-filter: blur(15px); border: 1px solid rgba(255,255,255,0.1);
+        }
+        .btn { @apply px-4 py-2 rounded-lg font-bold transition-all active:scale-95; }
+        .btn-primary { @apply bg-blue-600 hover:bg-blue-500 text-white; }
+        .btn-outline { @apply border border-gray-500 hover:bg-gray-700; }
+    </style>
+</head>
+<body>
+
+    <video id="video" autoplay playsinline muted></video>
+    <div id="three-canvas"></div>
+    <div class="crosshair"></div>
+
+    <!-- 初始化介面 -->
+    <div id="setup-layer" class="absolute inset-0 flex items-center justify-center z-20 bg-black/60 backdrop-blur-md">
+        <button id="startBtn" class="bg-blue-600 text-white px-10 py-5 rounded-full text-xl font-bold shadow-2xl">
+            啟動 AR 測量
+        </button>
+    </div>
+
+    <!-- 操作介面 -->
+    <div id="ui-layer" class="ui-layer hidden">
+        <div class="flex justify-between items-center mb-4">
+            <div class="text-left">
+                <p class="text-[10px] text-gray-400 uppercase tracking-widest">鏡頭高度</p>
+                <input type="number" id="hInput" value="1.5" step="0.1" class="bg-transparent text-xl font-bold w-16 focus:outline-none"> <span class="text-sm">m</span>
+            </div>
+            <div class="text-right">
+                <p id="mode-label" class="text-[10px] text-blue-400 uppercase tracking-widest">距離模式</p>
+                <p class="text-2xl font-black text-green-400"><span id="main-val">0.00</span> <span class="text-sm">m</span></p>
+            </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+            <button id="lockBtn" class="btn btn-primary text-sm">放置立方體</button>
+            <button id="heightBtn" class="btn btn-outline text-sm">測量高度</button>
+        </div>
+        
+        <p id="hint" class="text-[10px] text-gray-500 mt-3 text-center italic">對準目標底部以開始</p>
+    </div>
+
+    <script>
+        let scene, camera, renderer, cube, light, ambientLight;
+        let pitch = 0, isLocked = false, isHeightMode = false;
+        let baseDistance = 0;
+
+        const video = document.getElementById('video');
+        const hInput = document.getElementById('hInput');
+        const mainVal = document.getElementById('main-val');
+        const lockBtn = document.getElementById('lockBtn');
+        const heightBtn = document.getElementById('heightBtn');
+        const hint = document.getElementById('hint');
+        const modeLabel = document.getElementById('mode-label'); // 新增：修正連字號變數存取
+
+        function initThree() {
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(window.devicePixelRatio);
+            document.getElementById('three-canvas').appendChild(renderer.domElement);
+
+            // 視覺優化：半透明實體 + 邊框
+            const geometry = new THREE.BoxGeometry(1, 1, 1);
+            const material = new THREE.MeshStandardMaterial({ 
+                color: 0x3b82f6, 
+                transparent: true, 
+                opacity: 0.6,
+                roughness: 0.3,
+                metalness: 0.2
+            });
+            cube = new THREE.Mesh(geometry, material);
+            
+            // 修正：將 0xffwhite 更改為 0xffffff
+            const edges = new THREE.EdgesGeometry(geometry);
+            const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: 0xffffff }));
+            cube.add(line);
+            scene.add(cube);
+
+            // 加入光影
+            ambientLight = new THREE.AmbientLight(0xffffff, 0.7);
+            scene.add(ambientLight);
+            light = new THREE.DirectionalLight(0xffffff, 0.8);
+            light.position.set(5, 10, 5);
+            scene.add(light);
+
+            animate();
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const h = parseFloat(hInput.value) || 1.5;
+            const theta = 90 - pitch;
+            const radians = theta * (Math.PI / 180);
+
+            if (!isHeightMode) {
+                // 距離模式
+                if (theta > 0 && theta < 88) {
+                    const currentDist = h * Math.tan(radians);
+                    if (!isLocked) {
+                        mainVal.innerText = currentDist.toFixed(2);
+                        cube.position.set(0, 0.5, -currentDist);
+                        cube.visible = true;
+                    }
+                }
+            } else {
+                // 高度測量模式
+                const currentHeight = h + baseDistance * Math.tan((pitch - 90) * (Math.PI / 180));
+                mainVal.innerText = Math.abs(currentHeight).toFixed(2);
+                
+                cube.scale.y = Math.max(0.01, currentHeight);
+                cube.position.y = currentHeight / 2;
+            }
+
+            camera.position.set(0, h, 0);
+            camera.rotation.x = - (90 - theta) * (Math.PI / 180);
+            renderer.render(scene, camera);
+        }
+
+        // 放置功能切換
+        lockBtn.addEventListener('click', () => {
+            isLocked = !isLocked;
+            lockBtn.innerText = isLocked ? "重設位置" : "放置立方體";
+            if (isLocked) {
+                lockBtn.classList.remove('bg-blue-600');
+                lockBtn.classList.add('bg-red-600');
+            } else {
+                lockBtn.classList.add('bg-blue-600');
+                lockBtn.classList.remove('bg-red-600');
+            }
+            hint.innerText = isLocked ? "立方體已固定" : "對準目標底部以開始";
+        });
+
+        // 高度測量模式切換
+        heightBtn.addEventListener('click', () => {
+            if (!isHeightMode) {
+                // 進入高度模式
+                isHeightMode = true;
+                baseDistance = parseFloat(mainVal.innerText);
+                heightBtn.innerText = "結束測量";
+                modeLabel.innerText = "高度模式"; // 修正：使用 modeLabel 變數
+                hint.innerText = "請將準心移動到物體頂部";
+                cube.scale.y = 1; 
+            } else {
+                // 離開高度模式
+                isHeightMode = false;
+                heightBtn.innerText = "測量高度";
+                modeLabel.innerText = "距離模式"; // 修正：使用 modeLabel 變數
+                hint.innerText = "對準目標底部以開始";
+                cube.scale.y = 1;
+                cube.position.y = 0.5;
+            }
+        });
+
+        async function start() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+                video.srcObject = stream;
+                
+                if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+                    const res = await DeviceOrientationEvent.requestPermission();
+                    if (res === 'granted') window.addEventListener('deviceorientation', e => pitch = e.beta, true);
+                } else {
+                    window.addEventListener('deviceorientation', e => pitch = e.beta, true);
+                }
+
+                initThree();
+                document.getElementById('setup-layer').classList.add('hidden');
+                document.getElementById('ui-layer').classList.remove('hidden');
+            } catch (err) { 
+                console.error(err);
+                // 由於環境限制，不使用 alert
+            }
+        }
+
+        document.getElementById('startBtn').addEventListener('click', start);
+    </script>
+</body>
+</html>
